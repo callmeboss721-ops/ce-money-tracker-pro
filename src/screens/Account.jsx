@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ChevronRight,
   Wallet,
@@ -17,13 +17,14 @@ import {
   RefreshCw,
   FileLock2,
   Coins,
+  Smartphone,
 } from 'lucide-react';
 import { useStore } from '../lib/store';
 import { telegramUser } from '../lib/telegram';
 import { walletBalance, walletBalanceTHB } from '../lib/calc';
 import { fmtTHB, fmtCurrency, HIDDEN, maskLast4, yearOf } from '../lib/format';
 import { GROUPS, findProvider } from '../lib/logos';
-import { Sheet, WalletLogo, CategoryIcon, Switch, useUi, STROKE } from '../components/ui';
+import { Sheet, WalletLogo, CategoryIcon, BrandMark, Switch, useUi, STROKE } from '../components/ui';
 import { WalletForm, CategoryForm } from '../components/forms';
 
 export const DISCLAIMER = 'เครื่องหมายการค้าเป็นของเจ้าของแต่ละราย แอปนี้ไม่ได้เกี่ยวข้องหรือได้รับการรับรองจากธนาคาร';
@@ -70,8 +71,31 @@ export default function Account({ go }) {
   const [sub, setSub] = useState(null); // 'display' | 'backup' | 'fx' | 'privacy'
   const [fxCode, setFxCode] = useState('USD');
   const [fxVal, setFxVal] = useState('34.50');
+  const [canInstall, setCanInstall] = useState(() => Boolean(typeof window !== 'undefined' && window.__ceInstallPrompt));
   const tgClientUser = telegramUser();
   const fileRef = useRef();
+
+  useEffect(() => {
+    const syncInstall = () => setCanInstall(Boolean(window.__ceInstallPrompt));
+    window.addEventListener('ce-pwa-installable', syncInstall);
+    window.addEventListener('appinstalled', () => {
+      window.__ceInstallPrompt = null;
+      setCanInstall(false);
+    });
+    return () => window.removeEventListener('ce-pwa-installable', syncInstall);
+  }, []);
+
+  const installPwa = async () => {
+    const promptEvt = window.__ceInstallPrompt;
+    if (!promptEvt) return;
+    promptEvt.prompt();
+    const choice = await promptEvt.userChoice.catch(() => null);
+    if (choice?.outcome === 'accepted') {
+      window.__ceInstallPrompt = null;
+      setCanInstall(false);
+      toast('ติดตั้งแอป CE Money สำเร็จ');
+    }
+  };
 
   const fullName =
     [serverUser?.firstName, serverUser?.lastName].filter(Boolean).join(' ') ||
@@ -79,7 +103,7 @@ export default function Account({ go }) {
     'ผู้ใช้';
   const username = serverUser?.username || tgClientUser?.username || '';
   const photo = serverUser?.photoUrl || tgClientUser?.photo || '';
-  const isTelegramVerified = serverUser?.authMode === 'telegram';
+  const isTelegramVerified = serverUser?.authMode === 'telegram' || serverUser?.authMode === 'telegram_local';
 
   const fxRates = { USDT: usdtRate || 34.5, ...(settings.fxRates || {}) };
 
@@ -181,24 +205,29 @@ export default function Account({ go }) {
       <h1 className="h1" style={{ paddingTop: 8 }}>ตั้งค่าและบัญชี</h1>
 
       {/* 1. โปรไฟล์ */}
-      <section className="card row" style={{ gap: 14 }}>
-        {photo ? (
-          <img src={photo} alt="" width="56" height="56" style={{ borderRadius: '50%', border: '1px solid var(--line)' }} />
-        ) : (
-          <span style={{ width: 56, height: 56, borderRadius: '50%', display: 'grid', placeItems: 'center', background: 'linear-gradient(135deg, var(--gold-2), var(--gold-3))', color: '#1a1404', fontWeight: 700, fontSize: 22 }}>
-            {fullName.slice(0, 1)}
-          </span>
-        )}
-        <div className="col grow" style={{ gap: 2 }}>
-          <span className="label-xs">โปรไฟล์ส่วนตัว</span>
-          <div className="row" style={{ gap: 6 }}>
-            <span style={{ fontWeight: 600, fontSize: 17 }} className="truncate">{fullName}</span>
-            {isTelegramVerified && <CheckCircle2 size={16} strokeWidth={STROKE} className="income" />}
+      <section className="card stack" style={{ gap: 12 }}>
+        <div className="row" style={{ gap: 14 }}>
+          {photo ? (
+            <img src={photo} alt="" width="56" height="56" style={{ borderRadius: '50%', border: '1px solid var(--line)' }} />
+          ) : (
+            <BrandMark size={56} rounded={18} />
+          )}
+          <div className="col grow" style={{ gap: 2 }}>
+            <span className="label-xs">โปรไฟล์ส่วนตัว</span>
+            <div className="row" style={{ gap: 6 }}>
+              <span style={{ fontWeight: 600, fontSize: 17 }} className="truncate">{fullName}</span>
+              {isTelegramVerified && <CheckCircle2 size={16} strokeWidth={STROKE} className="income" />}
+            </div>
+            <span className="label-xs truncate">
+              {username ? `@${username}` : isTelegramVerified ? `Telegram ID: ${serverUser?.telegramId}` : 'เปิดผ่าน Telegram หรือติดตั้งลงหน้าจอหลักได้ทันที'}
+            </span>
           </div>
-          <span className="label-xs truncate">
-            {username ? `@${username}` : isTelegramVerified ? `Telegram ID: ${serverUser?.telegramId}` : 'เปิดผ่าน Telegram เพื่อเชื่อมบัญชีอัตโนมัติ'}
-          </span>
         </div>
+        {canInstall && (
+          <button type="button" className="btn-gold" onClick={installPwa} style={{ minHeight: 46 }}>
+            <Smartphone size={18} strokeWidth={STROKE} /> ติดตั้งแอป CE Money ลงหน้าจอหลัก
+          </button>
+        )}
       </section>
 
       {/* 2. แหล่งที่ติดตาม (Tracked Sources Card — Ref Image 3) */}

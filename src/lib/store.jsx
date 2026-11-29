@@ -148,6 +148,34 @@ export function StoreProvider({ children }) {
   // ---------- USDT Rate ----------
   const refreshRate = useCallback(async () => {
     if (isStandaloneRef.current) {
+      try {
+        const r = await fetch('https://api.coingecko.com/api/v3/simple/price?ids=tether&vs_currencies=thb');
+        if (r.ok) {
+          const j = await r.json();
+          const live = Number(j?.tether?.thb);
+          if (live > 15 && live < 80) {
+            const saved = localEngine.saveUsdtRate(round2(live));
+            setUsdtRate(saved);
+            return { rate: saved, source: 'coingecko' };
+          }
+        }
+      } catch {
+        /* try secondary open FX endpoint */
+      }
+      try {
+        const r2 = await fetch('https://open.er-api.com/v6/latest/USD');
+        if (r2.ok) {
+          const j2 = await r2.json();
+          const live2 = Number(j2?.rates?.THB);
+          if (live2 > 15 && live2 < 80) {
+            const saved = localEngine.saveUsdtRate(round2(live2));
+            setUsdtRate(saved);
+            return { rate: saved, source: 'er-api' };
+          }
+        }
+      } catch {
+        /* offline fallback */
+      }
       return { rate: usdtRate || 34.5, source: 'saved' };
     }
     const res = await apiJson('/api/rate');

@@ -17,6 +17,14 @@ export const logoUrl = (file) => {
   return `${BASE}assets/logos/${file}`;
 };
 
+export const ceBrandUrl = () => {
+  if (typeof window !== 'undefined' && window.__CE_LOGOS__?.['ce-mark.png']) {
+    return window.__CE_LOGOS__['ce-mark.png'];
+  }
+  if (typeof window !== 'undefined' && window.__CE_STANDALONE__) return null;
+  return `${BASE}icons/mark-192.png`;
+};
+
 function normalize(json) {
   const out = {};
   for (const g of GROUPS) {

@@ -21,6 +21,23 @@ import { initTelegram } from './lib/telegram';
 
 initTelegram();
 
+if (typeof window !== 'undefined') {
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    window.__ceInstallPrompt = e;
+    window.dispatchEvent(new Event('ce-pwa-installable'));
+  });
+  if (
+    'serviceWorker' in navigator &&
+    !window.__CE_STANDALONE__ &&
+    (window.location.protocol === 'https:' || window.location.hostname === 'localhost')
+  ) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('./sw.js').catch(() => {});
+    });
+  }
+}
+
 createRoot(document.getElementById('root')).render(
   <React.StrictMode>
     <StoreProvider>

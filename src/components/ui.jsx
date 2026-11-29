@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { X, ChevronLeft, Landmark, Smartphone, Bitcoin, Wallet, Repeat, ZoomIn, ZoomOut, Download } from 'lucide-react';
-import { logoUrl, findProvider } from '../lib/logos';
+import { logoUrl, ceBrandUrl, findProvider } from '../lib/logos';
 import { ICON_MAP } from '../lib/iconSet';
 import { useStore } from '../lib/store';
 
@@ -12,6 +12,49 @@ export const STROKE = 1.75;
 export function Icon({ name, size = ICON_SIZE, ...rest }) {
   const Cmp = ICON_MAP[name] || ICON_MAP.ellipsis;
   return <Cmp size={size} strokeWidth={STROKE} aria-hidden="true" {...rest} />;
+}
+
+export function BrandMark({ size = 44, rounded = 14 }) {
+  const [failed, setFailed] = useState(false);
+  const src = ceBrandUrl();
+  if (!src || failed) {
+    return (
+      <span
+        style={{
+          width: size,
+          height: size,
+          borderRadius: rounded,
+          display: 'grid',
+          placeItems: 'center',
+          background: 'linear-gradient(135deg, rgba(242,213,122,0.22), rgba(212,175,55,0.08))',
+          border: '1px solid var(--line)',
+          color: 'var(--gold)',
+          fontWeight: 800,
+          fontSize: Math.round(size * 0.36),
+          flexShrink: 0,
+        }}
+      >
+        CE
+      </span>
+    );
+  }
+  return (
+    <img
+      src={src}
+      alt="CE"
+      width={size}
+      height={size}
+      onError={() => setFailed(true)}
+      style={{
+        width: size,
+        height: size,
+        borderRadius: rounded,
+        objectFit: 'cover',
+        flexShrink: 0,
+        boxShadow: '0 4px 14px rgba(0, 0, 0, 0.45), inset 0 0 0 1px rgba(255, 255, 255, 0.14)',
+      }}
+    />
+  );
 }
 
 const GROUP_ICON = { bank: Landmark, ewallet: Smartphone, crypto: Bitcoin, cash: Wallet };

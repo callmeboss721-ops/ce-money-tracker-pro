@@ -13,7 +13,7 @@ import {
   txTHB,
 } from '../lib/calc';
 import { fmtTHB, fmtCurrency, HIDDEN, TH_DAYS, maskLast4, round2 } from '../lib/format';
-import { WalletLogo, CategoryIcon, STROKE } from '../components/ui';
+import { WalletLogo, CategoryIcon, BrandMark, STROKE } from '../components/ui';
 import { TxRow } from './Transactions';
 
 const PERIODS = [
@@ -61,21 +61,7 @@ export default function Overview({ go, openSearch, openNotifications, openTx, op
       {/* Header matching Ref 1 */}
       <header className="between" style={{ paddingTop: 4 }}>
         <div className="row" style={{ gap: 12, minWidth: 0 }}>
-          <span
-            style={{
-              width: 44,
-              height: 44,
-              borderRadius: 14,
-              display: 'grid',
-              placeItems: 'center',
-              background: 'linear-gradient(135deg, rgba(242,213,122,0.22), rgba(212,175,55,0.08))',
-              border: '1px solid var(--line)',
-              color: 'var(--gold)',
-              flexShrink: 0,
-            }}
-          >
-            <Coins size={22} strokeWidth={STROKE} />
-          </span>
+          <BrandMark size={44} rounded={14} />
           <div className="col" style={{ gap: 1, minWidth: 0 }}>
             <h1 className="en gold truncate" style={{ margin: 0, fontWeight: 800, fontSize: 15, letterSpacing: '0.12em' }}>
               CE MONEY TRACKER
