@@ -108,6 +108,24 @@ export async function maybeSendBudgetTelegramAlert(userId, categoryName, spent, 
   await sendTelegramMessage(row.telegram_id, msg);
 }
 
+export function resolvePublicOrigin() {
+  const explicit = (process.env.PUBLIC_APP_URL || '').trim().replace(/\/$/, '');
+  if (explicit) return explicit;
+  const prodDomain = (process.env.VERCEL_PROJECT_PRODUCTION_URL || '').trim().replace(/^https?:\/\//, '').replace(/\/$/, '');
+  if (prodDomain) return `https://${prodDomain}`;
+  const vercelUrl = (process.env.VERCEL_URL || '').trim().replace(/^https?:\/\//, '').replace(/\/$/, '');
+  if (vercelUrl) return `https://${vercelUrl}`;
+  return '';
+}
+
+export function getEffectiveWebhookSecret() {
+  if (process.env.WEBHOOK_SECRET) return String(process.env.WEBHOOK_SECRET);
+  if (process.env.BOT_TOKEN) {
+    return crypto.createHmac('sha256', 'ce-webhook-secret-v1').update(process.env.BOT_TOKEN).digest('hex').slice(0, 48);
+  }
+  return '';
+}
+
 /** Handle incoming Telegram update (from webhook or polling). */
 export async function handleTelegramUpdate(update) {
   const msg = update?.message;
@@ -129,20 +147,20 @@ export async function handleTelegramUpdate(update) {
   ensureUserSeeded(user);
 
   const text = msg.text.trim();
+  const appUrl = resolvePublicOrigin();
+  const replyMarkup = appUrl
+    ? { inline_keyboard: [[{ text: '💰 เปิด CE Money Tracker Pro', web_app: { url: appUrl } }]] }
+    : undefined;
 
   if (text.startsWith('/start') || text.startsWith('/help')) {
-    const appUrl = process.env.PUBLIC_APP_URL;
-    const replyMarkup = appUrl
-      ? { inline_keyboard: [[{ text: '💰 เปิด CE Money Tracker Pro', web_app: { url: appUrl } }]] }
-      : undefined;
-
     await sendTelegramMessage(
       msg.chat.id,
       `<b>ยินดีต้อนรับสู่ CE Money Tracker Pro</b> ✨\n\n` +
-        `คำสั่งด่วนผ่านแชท:\n` +
+        `คำสั่งด่วนผ่านแชท (ทำงานตลอด 24 ชม.):\n` +
         `• <code>/summary</code> — ดูยอดคงเหลือและสรุปเดือนนี้\n` +
         `• <code>/out 120 ข้าวเที่ยง</code> — บันทึกรายจ่ายด่วน\n` +
-        `• <code>/in 5000 ขายสินค้า</code> — บันทึกรายรับด่วน`,
+        `• <code>/in 5000 ขายสินค้า</code> — บันทึกรายรับด่วน\n` +
+        `• ส่งต่อข้อความแจ้งเตือนธนาคาร (K PLUS / SCB / MAKE / KTC / TrueMoney) เพื่อบันทึกอัตโนมัติ`,
       replyMarkup ? { reply_markup: replyMarkup } : {},
     );
     return;
@@ -240,6 +258,172 @@ export async function handleTelegramUpdate(update) {
   }
 }
 
+function bangkokNowParts() {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Bangkok',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    hour12: false,
+  }).formatToParts(new Date());
+  const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
+  return {
+    today: `${map.year}-${map.month}-${map.day}`,
+    hour: Number(map.hour === '24' ? 0 : map.hour),
+  };
+}
+
+/** Execute recurring rules & daily summary digest (callable by Vercel Cron OR 60s timer). */
+export async function runSchedulerTick({ fromCron = false } = {}) {
+  let processedRecurring = 0;
+  let sentSummaries = 0;
+  try {
+    const users = db.prepare('SELECT id, telegram_id, bot_prefs_json FROM users').all();
+    const { today, hour: curHour } = bangkokNowParts();
+
+    for (const u of users) {
+      const created = processDueRecurring(u.id);
+      processedRecurring += created.length;
+      let prefs = { ...DEFAULT_BOT_PREFS };
+      try {
+        prefs = { ...prefs, ...JSON.parse(u.bot_prefs_json || '{}') };
+      } catch {
+        /* ignore */
+      }
+
+      if (created.length > 0 && u.telegram_id && prefs.recurringAlerts && process.env.BOT_TOKEN) {
+        for (const item of created) {
+          await sendTelegramMessage(
+            u.telegram_id,
+            `🔁 <b>บันทึกรายการประจำอัตโนมัติ</b>\n${item.rule.note || 'รายการประจำ'}: <b>${item.rule.amount} ${item.rule.currency}</b> (${item.runDate})`,
+          );
+        }
+      }
+
+      const hourMatches = fromCron || curHour === Number(prefs.dailyHour ?? 20);
+      if (process.env.BOT_TOKEN && u.telegram_id && prefs.dailySummary && hourMatches && prefs.lastDailyDate !== today) {
+        const sent = await sendTelegramMessage(u.telegram_id, `🌙 <b>สรุปรายวันประจำวันที่ ${today}</b>\n\n` + buildUserSummaryText(u.id));
+        if (sent.ok) {
+          prefs.lastDailyDate = today;
+          db.prepare('UPDATE users SET bot_prefs_json = ? WHERE id = ?').run(JSON.stringify(prefs), u.id);
+          sentSummaries++;
+        }
+      }
+    }
+  } catch (err) {
+    logger.warn(`Scheduler tick warning: ${err.message}`);
+  }
+  return { processedRecurring, sentSummaries };
+}
+
+/** Register Telegram Webhook + Menu Button + Bot Commands automatically for a public HTTPS origin. */
+export async function registerTelegramWebhook(originOverride = '') {
+  const base = telegramApiBase();
+  if (!base) return { ok: false, error: 'BOT_TOKEN not configured' };
+
+  const origin = (originOverride || resolvePublicOrigin()).trim().replace(/\/$/, '');
+  if (!origin || !origin.startsWith('https://')) {
+    return { ok: false, error: 'ต้องใช้ HTTPS URL สาธารณะสำหรับตั้งค่า Telegram Webhook' };
+  }
+
+  const webhookUrl = `${origin}/api/telegram/webhook`;
+  const secretToken = getEffectiveWebhookSecret();
+
+  try {
+    const whRes = await fetch(`${base}/setWebhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url: webhookUrl,
+        secret_token: secretToken || undefined,
+        allowed_updates: ['message'],
+        drop_pending_updates: false,
+      }),
+    });
+    const whData = await whRes.json().catch(() => ({}));
+    if (!whRes.ok || !whData.ok) {
+      return { ok: false, error: whData.description || `setWebhook HTTP ${whRes.status}` };
+    }
+
+    // Best-effort: configure bot Menu Button ("CE Money") & "/" command menu
+    await Promise.allSettled([
+      fetch(`${base}/setChatMenuButton`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          menu_button: { type: 'web_app', text: 'CE Money', web_app: { url: `${origin}/` } },
+        }),
+      }),
+      fetch(`${base}/setMyCommands`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          commands: [
+            { command: 'start', description: 'เปิดแอป CE Money Tracker Pro และวิธีใช้งาน' },
+            { command: 'summary', description: 'ดูยอดรวมทุกวอลเล็ทและสรุปเดือนนี้' },
+            { command: 'out', description: 'บันทึกรายจ่ายด่วน เช่น /out 120 ข้าวเที่ยง' },
+            { command: 'in', description: 'บันทึกรายรับด่วน เช่น /in 5000 ขายของ' },
+          ],
+        }),
+      }),
+    ]);
+
+    const status = await getTelegramWebhookStatus();
+    return { ok: true, webhookUrl, ...status };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+}
+
+export async function getTelegramWebhookStatus() {
+  const base = telegramApiBase();
+  const publicOrigin = resolvePublicOrigin();
+  if (!base) {
+    return { configured: false, botUsername: null, webhookUrl: null, pendingUpdateCount: 0, publicOrigin };
+  }
+  try {
+    const [meRes, infoRes] = await Promise.all([fetch(`${base}/getMe`), fetch(`${base}/getWebhookInfo`)]);
+    const me = await meRes.json().catch(() => ({}));
+    const info = await infoRes.json().catch(() => ({}));
+    return {
+      configured: true,
+      botUsername: me?.result?.username || null,
+      botFirstName: me?.result?.first_name || null,
+      webhookUrl: info?.result?.url || null,
+      pendingUpdateCount: info?.result?.pending_update_count || 0,
+      lastErrorMessage: info?.result?.last_error_message || null,
+      publicOrigin,
+    };
+  } catch {
+    return { configured: true, botUsername: null, webhookUrl: null, pendingUpdateCount: 0, publicOrigin };
+  }
+}
+
+let vercelAutoRegistered = false;
+export async function ensureVercelWebhookRegistered() {
+  if (vercelAutoRegistered) return;
+  if (!process.env.VERCEL || !process.env.BOT_TOKEN) return;
+  const prodOrigin = (
+    process.env.PUBLIC_APP_URL ||
+    (process.env.VERCEL_PROJECT_PRODUCTION_URL ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}` : '')
+  )
+    .trim()
+    .replace(/\/$/, '');
+  if (!prodOrigin.startsWith('https://')) return;
+  vercelAutoRegistered = true;
+  try {
+    const info = await getTelegramWebhookStatus();
+    const expected = `${prodOrigin}/api/telegram/webhook`;
+    if (info.webhookUrl !== expected) {
+      await registerTelegramWebhook(prodOrigin);
+      logger.info(`Auto-registered Telegram Webhook on Vercel -> ${expected}`);
+    }
+  } catch {
+    /* non-fatal */
+  }
+}
+
 let schedulerStarted = false;
 
 /** Start background scheduler for recurring rules & daily Telegram digest + optional polling. */
@@ -247,52 +431,9 @@ export function startBotAndScheduler() {
   if (schedulerStarted) return;
   schedulerStarted = true;
 
-  // Run recurring & daily summary check every 60 seconds
-  const tick = async () => {
-    try {
-      const users = db.prepare('SELECT id, telegram_id, bot_prefs_json FROM users').all();
-      const now = new Date();
-      const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-      const curHour = now.getHours();
-
-      for (const u of users) {
-        const created = processDueRecurring(u.id);
-        let prefs = { ...DEFAULT_BOT_PREFS };
-        try {
-          prefs = { ...prefs, ...JSON.parse(u.bot_prefs_json || '{}') };
-        } catch {
-          /* ignore */
-        }
-
-        if (created.length > 0 && u.telegram_id && prefs.recurringAlerts && process.env.BOT_TOKEN) {
-          for (const item of created) {
-            await sendTelegramMessage(
-              u.telegram_id,
-              `🔁 <b>บันทึกรายการประจำอัตโนมัติ</b>\n${item.rule.note || 'รายการประจำ'}: <b>${item.rule.amount} ${item.rule.currency}</b> (${item.runDate})`,
-            );
-          }
-        }
-
-        if (
-          process.env.BOT_TOKEN &&
-          u.telegram_id &&
-          prefs.dailySummary &&
-          curHour === Number(prefs.dailyHour ?? 20) &&
-          prefs.lastDailyDate !== today
-        ) {
-          const sent = await sendTelegramMessage(u.telegram_id, `🌙 <b>สรุปรายวันประจำวันที่ ${today}</b>\n\n` + buildUserSummaryText(u.id));
-          if (sent.ok) {
-            prefs.lastDailyDate = today;
-            db.prepare('UPDATE users SET bot_prefs_json = ? WHERE id = ?').run(JSON.stringify(prefs), u.id);
-          }
-        }
-      }
-    } catch (err) {
-      logger.warn(`Scheduler tick warning: ${err.message}`);
-    }
-  };
-
-  setInterval(tick, 60 * 1000).unref();
+  setInterval(() => {
+    runSchedulerTick({ fromCron: false });
+  }, 60 * 1000).unref();
 
   if (!process.env.BOT_TOKEN) {
     logger.info('Telegram Bot idle: set BOT_TOKEN env variable to enable Telegram alerts & commands');

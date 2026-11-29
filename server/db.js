@@ -4,7 +4,8 @@ import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { DEFAULT_CATEGORIES } from '../src/lib/categories.js';
 
-const DATA_DIR = path.resolve(process.env.DATA_DIR || './data');
+const DEFAULT_DATA_DIR = process.env.VERCEL ? '/tmp/ce-money-tracker-data' : './data';
+const DATA_DIR = path.resolve(process.env.DATA_DIR || DEFAULT_DATA_DIR);
 export const SLIPS_DIR = path.join(DATA_DIR, 'slips');
 fs.mkdirSync(SLIPS_DIR, { recursive: true });
 
@@ -167,6 +168,7 @@ addColumnIfMissing('transactions', 'amount_thb', 'REAL');
 addColumnIfMissing('transactions', 'to_wallet_id', 'TEXT');
 addColumnIfMissing('transactions', 'to_amount', 'REAL');
 addColumnIfMissing('transactions', 'fee', 'REAL NOT NULL DEFAULT 0');
+addColumnIfMissing('slips', 'data_b64', 'TEXT');
 
 // Backfill amount_thb on legacy rows where NULL
 db.exec(`UPDATE transactions SET amount_thb = ROUND(amount * COALESCE(fx_rate, 1), 2) WHERE amount_thb IS NULL`);

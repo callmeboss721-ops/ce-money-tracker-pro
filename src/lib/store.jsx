@@ -28,6 +28,7 @@ export function StoreProvider({ children }) {
   const [pinUnlocked, setPinUnlocked] = useState(() => safeSessionGet('ce_pin_unlocked') === '1');
   const [botPrefs, setBotPrefs] = useState({ budgetAlerts: true, recurringAlerts: true, dailySummary: false, dailyHour: 20 });
   const [botConfigured, setBotConfigured] = useState(false);
+  const [botMeta, setBotMeta] = useState({ botUsername: null, webhookUrl: null, cloudStorage: false, serverless: false });
   const isStandaloneRef = useRef(false);
 
   useEffect(() => {
@@ -57,13 +58,29 @@ export function StoreProvider({ children }) {
     if (typeof data.botConfigured === 'boolean') setBotConfigured(data.botConfigured);
   }, []);
 
+  const probeServerHealth = useCallback(async () => {
+    try {
+      const h = await apiJson('/api/health');
+      if (h?.ok) {
+        if (typeof h.botConfigured === 'boolean') setBotConfigured(h.botConfigured);
+        setBotMeta({
+          botUsername: h.botUsername || null,
+          webhookUrl: h.webhookUrl || null,
+          cloudStorage: Boolean(h.cloudStorage),
+          serverless: Boolean(h.serverless),
+        });
+      }
+    } catch {
+      /* static host without /api/health */
+    }
+  }, []);
+
   const reload = useCallback(async () => {
     const isStaticHost =
       typeof window !== 'undefined' &&
       (window.location.protocol === 'file:' ||
         window.__CE_STANDALONE__ ||
-        window.location.hostname.endsWith('.github.io') ||
-        window.location.hostname.endsWith('.vercel.app'));
+        window.location.hostname.endsWith('.github.io'));
     if (isStandaloneRef.current || isStaticHost) {
       isStandaloneRef.current = true;
       const localData = localEngine.bootstrap();
@@ -78,6 +95,22 @@ export function StoreProvider({ children }) {
   const migrateLocalIfAny = useCallback(
     async (userId) => {
       try {
+        // Also merge any localEngine records additively so serverless cold starts never lose client records
+        const localSnap = localEngine.bootstrap();
+        const hasLocalSnapTx = (localSnap.transactions || []).length > 0 || (localSnap.budgets || []).length > 0;
+        if (hasLocalSnapTx) {
+          const syncedSnap = await apiJson('/api/sync', {
+            method: 'POST',
+            body: {
+              wallets: localSnap.wallets || [],
+              categories: localSnap.categories || [],
+              transactions: localSnap.transactions || [],
+              budgets: localSnap.budgets || [],
+            },
+          });
+          applyBootstrap(syncedSnap);
+        }
+
         const migratedFor = await getMeta('migratedToUser', null);
         if (migratedFor === userId) return;
         const [lw, lc, lt, lb] = await Promise.all([
@@ -125,26 +158,33 @@ export function StoreProvider({ children }) {
     (async () => {
       requestPersistence();
       await loadProviders();
+      const hasTgInitData = Boolean(window.Telegram?.WebApp?.initData);
       try {
         const boot = await reload();
         setAuthError(null);
-        if (!isStandaloneRef.current && boot?.user?.id) {
-          await migrateLocalIfAny(boot.user.id);
+        if (!isStandaloneRef.current) {
+          probeServerHealth();
+          if (boot?.user?.id) {
+            await migrateLocalIfAny(boot.user.id);
+          }
         }
       } catch (err) {
-        if (err.status === 401 || err.status === 403) {
+        if (hasTgInitData && (err.status === 401 || err.status === 403)) {
           setAuthError(err.message || 'ไม่สามารถยืนยันตัวตนกับเซิร์ฟเวอร์ได้');
         } else {
-          // Offline / standalone HTML artifact mode — seamlessly switch to localEngine!
+          // Opened outside Telegram in mobile Chrome or static host — run on-device localEngine + probe /api/health!
           isStandaloneRef.current = true;
           setAuthError(null);
           applyBootstrap(localEngine.bootstrap());
+          if (typeof window !== 'undefined' && !window.location.hostname.endsWith('.github.io') && window.location.protocol !== 'file:') {
+            probeServerHealth();
+          }
         }
       } finally {
         setReady(true);
       }
     })();
-  }, [reload, migrateLocalIfAny, applyBootstrap]);
+  }, [reload, migrateLocalIfAny, applyBootstrap, probeServerHealth]);
 
   // ---------- USDT Rate ----------
   const refreshRate = useCallback(async () => {
@@ -460,10 +500,21 @@ export function StoreProvider({ children }) {
 
   const sendBotTest = useCallback(async (chatId) => {
     if (isStandaloneRef.current) {
-      throw new Error('ฟีเจอร์บอทต้องรันคู่กับเซิร์ฟเวอร์ที่มี BOT_TOKEN');
+      throw new Error('กรุณาเปิดแอปผ่าน Telegram Mini App เพื่อทดสอบส่งข้อความจากเซิร์ฟเวอร์');
     }
     return apiJson('/api/bot/test', { method: 'POST', body: { chatId } });
   }, []);
+
+  const setupBotWebhook = useCallback(async () => {
+    if (isStandaloneRef.current) {
+      // Even when opened in Chrome outside Telegram, hitting /api/health triggers auto-webhook registration on Vercel Production!
+      await probeServerHealth();
+      return { ok: true, auto: true };
+    }
+    const res = await apiJson('/api/bot/setup-webhook', { method: 'POST' });
+    await probeServerHealth();
+    return res;
+  }, [probeServerHealth]);
 
   // ---------- notifications / settings ----------
   const markAllRead = useCallback(async () => {
@@ -561,6 +612,7 @@ export function StoreProvider({ children }) {
       pinUnlocked,
       botPrefs,
       botConfigured,
+      botMeta,
       activeWallets: wallets.filter((w) => !w.deletedAt),
       activeTx: transactions.filter((t) => !t.deletedAt),
       activeBudgets: budgets.filter((b) => !b.deletedAt),
@@ -587,6 +639,8 @@ export function StoreProvider({ children }) {
       lockNow,
       updateBotPrefs,
       sendBotTest,
+      setupBotWebhook,
+      probeServerHealth,
       markAllRead,
       updateSettings,
       exportCsv,
@@ -612,6 +666,7 @@ export function StoreProvider({ children }) {
       pinUnlocked,
       botPrefs,
       botConfigured,
+      botMeta,
       refreshRate,
       saveUsdtRate,
       saveTransaction,
@@ -634,6 +689,8 @@ export function StoreProvider({ children }) {
       lockNow,
       updateBotPrefs,
       sendBotTest,
+      setupBotWebhook,
+      probeServerHealth,
       markAllRead,
       updateSettings,
       exportCsv,

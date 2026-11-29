@@ -665,14 +665,28 @@ export function TrashAndHistoryPage({ onClose }) {
 
 /* ======================= 6. Phase 4 Telegram Bot Page (บอทแจ้งเตือน) ======================= */
 export function BotSettingsPage({ onClose }) {
-  const { serverUser, botPrefs, botConfigured, updateBotPrefs, sendBotTest } = useStore();
+  const { serverUser, botPrefs, botConfigured, botMeta, updateBotPrefs, sendBotTest, setupBotWebhook } = useStore();
   const { toast } = useUi();
   const [chatId, setChatId] = useState(serverUser?.telegramId || '');
   const [sending, setSending] = useState(false);
+  const [syncingWh, setSyncingWh] = useState(false);
 
   const toggle = async (patch) => {
     await updateBotPrefs(patch);
     toast('บันทึกการตั้งค่าแจ้งเตือนแล้ว');
+  };
+
+  const handleSetupWebhook = async () => {
+    setSyncingWh(true);
+    try {
+      await setupBotWebhook();
+      haptic('success');
+      toast('เชื่อมต่อ Webhook และปุ่มเมนู Telegram เรียบร้อยแล้ว');
+    } catch (e) {
+      toast(e.message || 'ตั้งค่า Webhook ไม่สำเร็จ');
+    } finally {
+      setSyncingWh(false);
+    }
   };
 
   const handleTest = async () => {
@@ -690,21 +704,33 @@ export function BotSettingsPage({ onClose }) {
   };
 
   return (
-    <Sheet title="บอทแจ้งเตือน Telegram" onClose={onClose} full>
+    <Sheet title="บอทแจ้งเตือน Telegram (24 ชม.)" onClose={onClose} full>
       <div className="stack">
-        <section className="card row" style={{ gap: 12 }}>
-          <BellRing size={24} strokeWidth={STROKE} className={botConfigured ? 'income' : 'gold'} />
-          <div className="col grow" style={{ gap: 2 }}>
-            <div className="row" style={{ gap: 6 }}>
-              <span style={{ fontWeight: 600 }}>สถานะ BOT_TOKEN (ฝั่งเซิร์ฟเวอร์)</span>
-              {botConfigured && <CheckCircle2 size={16} strokeWidth={STROKE} className="income" />}
+        <section className="card stack" style={{ gap: 10 }}>
+          <div className="row" style={{ gap: 12 }}>
+            <BellRing size={24} strokeWidth={STROKE} className={botConfigured ? 'income' : 'gold'} />
+            <div className="col grow" style={{ gap: 2 }}>
+              <div className="row" style={{ gap: 6 }}>
+                <span style={{ fontWeight: 600 }}>
+                  {botMeta?.botUsername ? `@${botMeta.botUsername}` : 'สถานะ BOT_TOKEN (Serverless 24 ชม.)'}
+                </span>
+                {botConfigured && <CheckCircle2 size={16} strokeWidth={STROKE} className="income" />}
+              </div>
+              <span className="label-xs">
+                {botConfigured
+                  ? botMeta?.webhookUrl
+                    ? `Webhook ออนไลน์ 24 ชม. (${botMeta.cloudStorage ? 'Cloud KV ถาวร' : 'Serverless Sync'})`
+                    : 'เชื่อมต่อ BOT_TOKEN แล้ว พร้อมผูก Webhook อัตโนมัติ'
+                  : 'ตั้งค่า BOT_TOKEN ใน Vercel Environment Variables เพื่อเปิดบอท 24 ชม.'}
+              </span>
             </div>
-            <span className="label-xs">
-              {botConfigured
-                ? 'เชื่อมต่อ BOT_TOKEN จาก Environment Variable พร้อมส่งแจ้งเตือนแล้ว'
-                : 'ยังไม่ได้ตั้งค่า BOT_TOKEN ใน Environment Variable ของเซิร์ฟเวอร์'}
-            </span>
           </div>
+          {botConfigured && (
+            <button type="button" className="btn-ghost" disabled={syncingWh} onClick={handleSetupWebhook} style={{ minHeight: 42 }}>
+              <RotateCcw size={16} strokeWidth={STROKE} />{' '}
+              {syncingWh ? 'กำลังซิงก์ Webhook…' : 'เชื่อมต่อ / รีเฟรช Webhook & ปุ่มเปิดแอปอัตโนมัติ'}
+            </button>
+          )}
         </section>
 
         <section className="card stack" style={{ gap: 12 }}>

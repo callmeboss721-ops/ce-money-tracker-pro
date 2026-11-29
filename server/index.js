@@ -2,7 +2,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { authenticateRequest, signSlipToken, verifySlipToken } from './auth.js';
 import {
   db,
@@ -23,7 +23,13 @@ import {
   sendTelegramMessage,
   buildUserSummaryText,
   maybeSendBudgetTelegramAlert,
+  getEffectiveWebhookSecret,
+  registerTelegramWebhook,
+  getTelegramWebhookStatus,
+  ensureVercelWebhookRegistered,
+  runSchedulerTick,
 } from './bot.js';
+import { isCloudConfigured, hydrateFromCloud, flushToCloud } from './cloudStore.js';
 import { logger } from './logger.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -105,6 +111,17 @@ function sendJson(res, status, data) {
 }
 
 function readBuffer(req, maxBytes) {
+  if (req.body !== undefined && req.body !== null) {
+    if (Buffer.isBuffer(req.body)) {
+      if (req.body.length > maxBytes) return Promise.reject(Object.assign(new Error('ไฟล์มีขนาดเกินกำหนด'), { status: 413 }));
+      return Promise.resolve(req.body);
+    }
+    if (typeof req.body === 'string') {
+      const b = Buffer.from(req.body, 'utf8');
+      if (b.length > maxBytes) return Promise.reject(Object.assign(new Error('ไฟล์มีขนาดเกินกำหนด'), { status: 413 }));
+      return Promise.resolve(b);
+    }
+  }
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
@@ -123,6 +140,9 @@ function readBuffer(req, maxBytes) {
 }
 
 async function readJson(req) {
+  if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
+    return req.body;
+  }
   const buf = await readBuffer(req, MAX_JSON_BYTES);
   if (!buf.length) return {};
   try {
@@ -171,20 +191,51 @@ function csvCell(val) {
 async function handleApi(req, res, url) {
   const pathname = url.pathname;
 
+  // Public Health & Bot Status endpoint (safe metadata only — zero secrets exposed)
+  if (pathname === '/api/health' && req.method === 'GET') {
+    await ensureVercelWebhookRegistered();
+    const botStatus = process.env.BOT_TOKEN ? await getTelegramWebhookStatus() : { configured: false };
+    return sendJson(res, 200, {
+      ok: true,
+      serverless: Boolean(process.env.VERCEL),
+      cloudStorage: isCloudConfigured(),
+      botConfigured: Boolean(process.env.BOT_TOKEN),
+      botUsername: botStatus.botUsername || null,
+      webhookUrl: botStatus.webhookUrl || null,
+    });
+  }
+
+  // Vercel Cron endpoint for recurring rules & 20:00 Bangkok daily Telegram digest
+  if (pathname === '/api/cron/daily' && (req.method === 'GET' || req.method === 'POST')) {
+    if (process.env.CRON_SECRET) {
+      const authHdr = String(req.headers['authorization'] || '');
+      const expected = `Bearer ${process.env.CRON_SECRET}`;
+      const a = Buffer.from(authHdr);
+      const b = Buffer.from(expected);
+      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        return sendJson(res, 401, { error: 'Unauthorized cron request' });
+      }
+    }
+    const result = await runSchedulerTick({ fromCron: true });
+    await flushToCloud(db);
+    return sendJson(res, 200, { ok: true, ...result });
+  }
+
   // Phase 4: Telegram Webhook endpoint (authenticated via secret token header)
   if (pathname === '/api/telegram/webhook' && req.method === 'POST') {
     if (!process.env.BOT_TOKEN) return sendJson(res, 503, { error: 'BOT_TOKEN not configured' });
-    if (process.env.WEBHOOK_SECRET) {
+    const requiredSecret = process.env.WEBHOOK_SECRET || (process.env.VERCEL ? getEffectiveWebhookSecret() : '');
+    if (requiredSecret) {
       const got = String(req.headers['x-telegram-bot-api-secret-token'] || '');
-      const exp = String(process.env.WEBHOOK_SECRET);
       const a = Buffer.from(got);
-      const b = Buffer.from(exp);
+      const b = Buffer.from(String(requiredSecret));
       if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
         return sendJson(res, 401, { error: 'Invalid webhook secret' });
       }
     }
     const update = await readJson(req);
     await handleTelegramUpdate(update);
+    await flushToCloud(db);
     return sendJson(res, 200, { ok: true });
   }
 
@@ -205,23 +256,35 @@ async function handleApi(req, res, url) {
     }
 
     const row = db
-      .prepare('SELECT mime_type, size_bytes, rel_path FROM slips WHERE user_id = ? AND id = ?')
+      .prepare('SELECT mime_type, size_bytes, rel_path, data_b64 FROM slips WHERE user_id = ? AND id = ?')
       .get(authedUserId, slipId);
     if (!row) return sendJson(res, 404, { error: 'ไม่พบไฟล์สลิปหรือไม่มีสิทธิ์เข้าถึง' });
 
     const absPath = path.resolve(SLIPS_DIR, row.rel_path);
-    if (!absPath.startsWith(SLIPS_DIR + path.sep) || !fs.existsSync(absPath)) {
-      return sendJson(res, 404, { error: 'ไม่พบไฟล์สลิป' });
+    if (absPath.startsWith(SLIPS_DIR + path.sep) && fs.existsSync(absPath)) {
+      res.writeHead(200, {
+        'Content-Type': row.mime_type,
+        'Content-Length': row.size_bytes,
+        'Cache-Control': 'private, no-store, max-age=0',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      fs.createReadStream(absPath).pipe(res);
+      return;
     }
 
-    res.writeHead(200, {
-      'Content-Type': row.mime_type,
-      'Content-Length': row.size_bytes,
-      'Cache-Control': 'private, no-store, max-age=0',
-      'X-Content-Type-Options': 'nosniff',
-    });
-    fs.createReadStream(absPath).pipe(res);
-    return;
+    if (row.data_b64) {
+      const buf = Buffer.from(row.data_b64, 'base64');
+      res.writeHead(200, {
+        'Content-Type': row.mime_type,
+        'Content-Length': buf.length,
+        'Cache-Control': 'private, no-store, max-age=0',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(buf);
+      return;
+    }
+
+    return sendJson(res, 404, { error: 'ไม่พบไฟล์สลิป' });
   }
 
   // Every other API endpoint MUST pass authenticateRequest
@@ -309,10 +372,11 @@ async function handleApi(req, res, url) {
     fs.writeFileSync(path.join(dir, filename), imgBuf, { mode: 0o600 });
 
     const now = new Date().toISOString();
+    const inlineB64 = imgBuf.length <= 2 * 1024 * 1024 ? imgBuf.toString('base64') : null;
     db.prepare(
-      `INSERT INTO slips (user_id, id, mime_type, size_bytes, rel_path, orig_name, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    ).run(user.id, slipId, mime, imgBuf.length, `${safe}/${filename}`, origName, now);
+      `INSERT INTO slips (user_id, id, mime_type, size_bytes, rel_path, orig_name, data_b64, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(user.id, slipId, mime, imgBuf.length, `${safe}/${filename}`, origName, inlineB64, now);
 
     return sendJson(res, 201, { id: slipId, mimeType: mime, size: imgBuf.length });
   }
@@ -820,6 +884,20 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { ok: true });
   }
 
+  if (pathname === '/api/bot/status' && req.method === 'GET') {
+    const status = await getTelegramWebhookStatus();
+    return sendJson(res, 200, { ...status, cloudStorage: isCloudConfigured() });
+  }
+
+  if (pathname === '/api/bot/setup-webhook' && req.method === 'POST') {
+    if (!process.env.BOT_TOKEN) {
+      return sendJson(res, 400, { error: 'ยังไม่ได้ตั้งค่า BOT_TOKEN ใน Environment Variable ของเซิร์ฟเวอร์' });
+    }
+    const result = await registerTelegramWebhook();
+    if (!result.ok) return sendJson(res, 400, { error: result.error || 'ตั้งค่า Webhook ไม่สำเร็จ' });
+    return sendJson(res, 200, result);
+  }
+
   // Notifications
   if (pathname === '/api/notifications' && req.method === 'POST') {
     const body = await readJson(req);
@@ -1117,24 +1195,49 @@ function serveStatic(req, res, url) {
   res.end('Build not found. Run npm run build first.');
 }
 
-const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+export async function handleApiRequest(req, res) {
+  const proto = req.headers['x-forwarded-proto'] || 'http';
+  const url = new URL(req.url || '/', `${proto}://${req.headers.host || 'localhost'}`);
+  if (url.searchParams.has('__path')) {
+    url.pathname = url.searchParams.get('__path') || url.pathname;
+    url.searchParams.delete('__path');
+  }
   try {
-    if (url.pathname.startsWith('/api/')) {
-      await handleApi(req, res, url);
-    } else {
-      serveStatic(req, res, url);
+    await hydrateFromCloud(db);
+    await handleApi(req, res, url);
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      await flushToCloud(db);
     }
   } catch (err) {
-    logger.error(`Request failed ${req.method} ${url.pathname}: ${err.message}`);
+    logger.error(`API request failed ${req.method} ${url.pathname}: ${err.message}`);
     if (!res.headersSent) {
       sendJson(res, err.status || 500, { error: err.message || 'เกิดข้อผิดพลาดภายในระบบ' });
     }
   }
-});
+}
 
-startBotAndScheduler();
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
-server.listen(PORT, '0.0.0.0', () => {
-  logger.info(`CE Money Tracker Pro server listening on http://0.0.0.0:${PORT}`);
-});
+if (isMain) {
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    if (url.pathname.startsWith('/api/')) {
+      return handleApiRequest(req, res);
+    }
+    try {
+      serveStatic(req, res, url);
+    } catch (err) {
+      logger.error(`Static request failed ${req.method} ${url.pathname}: ${err.message}`);
+      if (!res.headersSent) {
+        sendJson(res, err.status || 500, { error: err.message || 'เกิดข้อผิดพลาดภายในระบบ' });
+      }
+    }
+  });
+
+  hydrateFromCloud(db, { force: true }).finally(() => {
+    startBotAndScheduler();
+    server.listen(PORT, '0.0.0.0', () => {
+      logger.info(`CE Money Tracker Pro server listening on http://0.0.0.0:${PORT}`);
+    });
+  });
+}

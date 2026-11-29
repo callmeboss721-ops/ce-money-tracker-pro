@@ -4,6 +4,18 @@
   "installCommand": "npm install",
   "buildCommand": "npm run build",
   "outputDirectory": "dist",
+  "functions": {
+    "api/index.js": {
+      "maxDuration": 30,
+      "memory": 512
+    }
+  },
+  "crons": [
+    {
+      "path": "/api/cron/daily",
+      "schedule": "0 13 * * *"
+    }
+  ],
   "headers": [
     {
       "source": "/sw.js",
@@ -19,6 +31,10 @@
     }
   ],
   "rewrites": [
+    {
+      "source": "/api/(.*)",
+      "destination": "/api/index?__path=/api/$1"
+    },
     {
       "source": "/((?!api/|assets/|icons/|manifest\\.webmanifest|sw\\.js).*)",
       "destination": "/index.html"
