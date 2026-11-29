@@ -22,6 +22,12 @@ export async function apiJson(path, { method = 'GET', body } = {}) {
     credentials: 'same-origin',
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
+  const ct = res.headers.get('content-type') || '';
+  if (res.ok && !ct.includes('application/json')) {
+    const err = new Error('Static host (no JSON API)');
+    err.status = 404;
+    throw err;
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const err = new Error(data.error || `Request failed (${res.status})`);
